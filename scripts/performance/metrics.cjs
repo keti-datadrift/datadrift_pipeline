@@ -71,11 +71,7 @@ function trialTable(group, repeats) {
       항목: name,
       ...Object.fromEntries(columns.map((c) => [c.label, ""])),
       "항목 평균(초)": seconds(result.meanMs),
-      상태: result.complete
-        ? result.targetMet
-          ? "목표 이내"
-          : "목표 초과"
-        : "불완전 · 판정 불가",
+      상태: result.complete ? "완료" : "불완전",
     });
   }
   return { headers: Object.keys(rows[0]), rows };

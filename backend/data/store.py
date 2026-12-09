@@ -9,6 +9,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(os.environ.get("DATADRIFT_STATE", ".runtime")).resolve()
+_WRITE_SEQ = 0
+
+
+def bump_write_seq():
+    global _WRITE_SEQ
+    _WRITE_SEQ += 1
+
+
+def cache_token(con=None):
+    db_path = ROOT / "catalog.sqlite"
+    wal_path = ROOT / "catalog.sqlite-wal"
+    db_stat = db_path.stat() if db_path.exists() else None
+    wal_stat = wal_path.stat() if wal_path.exists() else None
+    return (
+        str(ROOT),
+        _WRITE_SEQ,
+        (db_stat.st_mtime_ns, db_stat.st_size) if db_stat else None,
+        (wal_stat.st_mtime_ns, wal_stat.st_size) if wal_stat else None,
+    )
 
 
 def now():
@@ -64,6 +83,7 @@ def save(kind, value, con=None):
         "INSERT INTO objects VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
         (kind, value["id"], json.dumps(value, ensure_ascii=False)),
     )
+    bump_write_seq()
     return value
 
 
@@ -139,6 +159,22 @@ def initialize_read_indexes():
         c.execute("""CREATE TABLE IF NOT EXISTS dataset_images (
             dataset_id TEXT, sample_id TEXT, image TEXT,
             PRIMARY KEY(dataset_id, sample_id))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS dataset_rows (
+            dataset_id TEXT NOT NULL,
+            row_index INTEGER NOT NULL,
+            sample_id TEXT NOT NULL,
+            split TEXT,
+            source TEXT,
+            label_state TEXT,
+            human_verified INTEGER,
+            body TEXT NOT NULL,
+            PRIMARY KEY(dataset_id, row_index))""")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dataset_rows_sample ON dataset_rows(dataset_id, sample_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dataset_rows_filter ON dataset_rows(dataset_id, split, source, label_state, human_verified, row_index)"
+        )
         c.execute("""CREATE TRIGGER IF NOT EXISTS workspace_data_delete AFTER DELETE ON objects BEGIN
             DELETE FROM workspace_data WHERE old.kind='workspace' AND workspace_id=old.id;
             UPDATE workspace_data SET dataset_id=NULL WHERE old.kind='dataset' AND dataset_id=old.id;
@@ -150,7 +186,9 @@ def initialize_read_indexes():
                 "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
                 (trigger_name,),
             ).fetchone()
-            if old and "$.reviewed_count" not in old[0]:
+            if old and (
+                "$.reviewed_count" not in old[0] or "dataset_rows" not in old[0]
+            ):
                 c.execute(f"DROP TRIGGER {trigger_name}")
                 changed = True
             c.execute(f"""CREATE TRIGGER IF NOT EXISTS dataset_index_{event.lower()}
@@ -162,11 +200,28 @@ def initialize_read_indexes():
                     SELECT new.id, json_extract(value, '$.id'), json_extract(value, '$.image')
                     FROM json_each(new.body, '$.rows') WHERE true
                     ON CONFLICT(dataset_id, sample_id) DO NOTHING;
+                DELETE FROM dataset_rows WHERE dataset_id=new.id;
+                INSERT INTO dataset_rows (dataset_id, row_index, sample_id, split, source, label_state, human_verified, body)
+                    SELECT new.id,
+                           key,
+                           json_extract(value, '$.id'),
+                           json_extract(value, '$.split'),
+                           json_extract(value, '$.source'),
+                           coalesce(json_extract(value, '$.label_state'), 'labeled'),
+                           CASE WHEN json_extract(value, '$.human_verified') THEN 1 ELSE 0 END,
+                           value
+                    FROM json_each(new.body, '$.rows');
                 END""")
+        old_del = c.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='dataset_index_delete'"
+        ).fetchone()
+        if old_del and "dataset_rows" not in old_del[0]:
+            c.execute("DROP TRIGGER dataset_index_delete")
         c.execute("""CREATE TRIGGER IF NOT EXISTS dataset_index_delete
             AFTER DELETE ON objects WHEN old.kind='dataset' BEGIN
             DELETE FROM dataset_summaries WHERE id=old.id;
             DELETE FROM dataset_images WHERE dataset_id=old.id;
+            DELETE FROM dataset_rows WHERE dataset_id=old.id;
             END""")
         if changed:
             c.execute("UPDATE objects SET body=body WHERE kind='dataset'")
@@ -202,6 +257,131 @@ def image_path(dataset_id, sample_id):
     if row is None or not row["image"]:
         raise KeyError(f"Image not found: {sample_id}")
     return row["image"]
+
+
+def _row_filter_sql(dataset_id, split=None, source=None, review=None):
+    clauses = ["dataset_id=?"]
+    params = [dataset_id]
+    if split is not None:
+        clauses.append("split=?")
+        params.append(split)
+    if source is not None:
+        clauses.append("source=?")
+        params.append(source)
+    if review == "unlabeled":
+        clauses.append("label_state='unlabeled'")
+    elif review == "verified":
+        clauses.append("human_verified=1 AND label_state!='unlabeled'")
+    elif review == "pending":
+        clauses.append("human_verified=0 AND label_state!='unlabeled'")
+    return " AND ".join(clauses), params
+
+
+def dataset_sample_page(
+    dataset_id,
+    *,
+    split=None,
+    source=None,
+    review=None,
+    offset=0,
+    limit=24,
+    ids_only=False,
+):
+    if (
+        os.environ.get("DATADRIFT_SAMPLE_QUERY_MODE") == "json_each"
+        and split is None
+        and source is None
+        and review is None
+    ):
+        with db() as c:
+            row = c.execute(
+                "SELECT json_array_length(body, '$.rows') FROM objects WHERE kind='dataset' AND id=?",
+                (dataset_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"dataset not found: {dataset_id}")
+            total = row[0] or 0
+            if ids_only:
+                ids = [
+                    r[0]
+                    for r in c.execute(
+                        "SELECT json_extract(j.value, '$.id') FROM objects o, json_each(o.body, '$.rows') j WHERE o.kind='dataset' AND o.id=?",
+                        (dataset_id,),
+                    )
+                ]
+                return total, ids
+            items = [
+                json.loads(r[0])
+                for r in c.execute(
+                    "SELECT j.value FROM objects o, json_each(o.body, '$.rows') j WHERE o.kind='dataset' AND o.id=? LIMIT ? OFFSET ?",
+                    (dataset_id, limit, offset),
+                )
+            ]
+            return total, items
+    where, params = _row_filter_sql(dataset_id, split=split, source=source, review=review)
+    with db() as c:
+        if (
+            c.execute(
+                "SELECT 1 FROM objects WHERE kind='dataset' AND id=?", (dataset_id,)
+            ).fetchone()
+            is None
+        ):
+            raise KeyError(f"dataset not found: {dataset_id}")
+        total = c.execute(
+            f"SELECT count(*) FROM dataset_rows WHERE {where}", params
+        ).fetchone()[0]
+        if ids_only:
+            ids = [
+                r[0]
+                for r in c.execute(
+                    f"SELECT sample_id FROM dataset_rows WHERE {where} ORDER BY row_index",
+                    params,
+                )
+            ]
+            return total, ids
+        items = [
+            json.loads(r[0])
+            for r in c.execute(
+                f"SELECT body FROM dataset_rows WHERE {where} ORDER BY row_index LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            )
+        ]
+        return total, items
+
+
+def dataset_rows_filtered(dataset_id, *, split=None, source=None, review=None):
+    where, params = _row_filter_sql(dataset_id, split=split, source=source, review=review)
+    with db() as c:
+        if (
+            c.execute(
+                "SELECT 1 FROM objects WHERE kind='dataset' AND id=?", (dataset_id,)
+            ).fetchone()
+            is None
+        ):
+            raise KeyError(f"dataset not found: {dataset_id}")
+        return [
+            json.loads(r[0])
+            for r in c.execute(
+                f"SELECT body FROM dataset_rows WHERE {where} ORDER BY row_index",
+                params,
+            )
+        ]
+
+
+def dataset_sample_get(dataset_id, sample_id):
+    with db() as c:
+        if (
+            c.execute(
+                "SELECT 1 FROM objects WHERE kind='dataset' AND id=?", (dataset_id,)
+            ).fetchone()
+            is None
+        ):
+            raise KeyError(f"dataset not found: {dataset_id}")
+        row = c.execute(
+            "SELECT body FROM dataset_rows WHERE dataset_id=? AND sample_id=? LIMIT 1",
+            (dataset_id, sample_id),
+        ).fetchone()
+    return json.loads(row[0]) if row is not None else None
 
 
 def job_summaries(kind=None):

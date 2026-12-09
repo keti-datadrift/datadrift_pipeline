@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 
 from fastapi import APIRouter
 
@@ -14,6 +15,9 @@ from backend.schemas.contracts import Reconstruction, Workspace
 from backend.schemas.validation import require_labels
 
 router = APIRouter()
+_PREVIEW_CACHE: OrderedDict = OrderedDict()
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_MAXSIZE = 32
 
 
 def reconstruct(body: Reconstruction, con=None):
@@ -154,7 +158,19 @@ def reconstruct(body: Reconstruction, con=None):
 
 @router.post("/api/reconstructions/preview")
 def preview(body: Reconstruction):
-    return s.public_dataset(reconstruct(body))
+    key = (s.cache_token(), body.model_dump_json())
+    with _PREVIEW_LOCK:
+        cached = _PREVIEW_CACHE.get(key)
+        if cached is not None:
+            _PREVIEW_CACHE.move_to_end(key)
+            return cached | {"id": s.uid(), "created_at": s.now()}
+    result = s.public_dataset(reconstruct(body))
+    with _PREVIEW_LOCK:
+        _PREVIEW_CACHE[key] = result
+        _PREVIEW_CACHE.move_to_end(key)
+        while len(_PREVIEW_CACHE) > _PREVIEW_MAXSIZE:
+            _PREVIEW_CACHE.popitem(last=False)
+    return result
 
 
 @router.post("/api/reconstructions", status_code=201)

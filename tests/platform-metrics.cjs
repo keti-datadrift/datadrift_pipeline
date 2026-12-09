@@ -146,7 +146,7 @@ test("item averages retain equal weights and trial tables keep failures/missing 
   assert.equal(table.rows[0]["3회(초)"], "미측정");
   assert.equal(table.rows[1]["2회(초)"], "실패");
   assert.equal(table.rows.at(-1)["항목 평균(초)"], "0.600");
-  assert.equal(table.rows.at(-1).상태, "불완전 · 판정 불가");
+  assert.equal(table.rows.at(-1).상태, "불완전");
   const allFailed = [{ stats: summarize([{ ok: false }], 2500) }];
   assert.equal(itemAverage(allFailed, 2500).meanMs, null);
   assert.equal(itemAverage([], 2500).targetMet, false);
