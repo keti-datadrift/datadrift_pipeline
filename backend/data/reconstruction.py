@@ -13,11 +13,19 @@ def value(row, field):
     if field == "category":
         result = row.get("category")
     else:
-        if field in row.get("unscored_fields", []):
+        unscored = row.get("unscored_fields")
+        if unscored and field in unscored:
             return MISSING
         result = row.get("target", {}).get(field)
     if result is None or result in ("unknown", "not_applicable", ""):
         return MISSING
+    if (
+        isinstance(result, str)
+        and '"' not in result
+        and "\\" not in result
+        and result.isprintable()
+    ):
+        return f'"{result}"'
     return json.dumps(
         sorted(result) if isinstance(result, list) else result,
         ensure_ascii=False,

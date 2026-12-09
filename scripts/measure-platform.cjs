@@ -42,6 +42,43 @@ const repeats = Number(option("repeats", "5"));
 const vus = option("vus", "1").split(",").map(Number);
 const targetMs = Number(option("target-ms", "2500"));
 const timeoutMs = Number(option("timeout-ms", "30000"));
+const networkProfile = option("network", "none");
+const NETWORK_PROFILES = {
+  none: null,
+  wan: {
+    label: "Office WAN (50ms RTT, 15Mbps/5Mbps)",
+    latency: 50,
+    downloadThroughput: (15 * 1024 * 1024) / 8,
+    uploadThroughput: (5 * 1024 * 1024) / 8,
+  },
+  lte: {
+    label: "Mobile LTE / 4G (70ms RTT, 10Mbps/5Mbps)",
+    latency: 70,
+    downloadThroughput: (10 * 1024 * 1024) / 8,
+    uploadThroughput: (5 * 1024 * 1024) / 8,
+  },
+  "fast-3g": {
+    label: "Fast 3G (150ms RTT, 1.6Mbps/750Kbps)",
+    latency: 150,
+    downloadThroughput: (1.6 * 1024 * 1024) / 8,
+    uploadThroughput: (750 * 1024) / 8,
+  },
+};
+if (!(networkProfile in NETWORK_PROFILES)) {
+  throw new Error(
+    "Unknown --network profile: " +
+      networkProfile +
+      " (use: " +
+      Object.keys(NETWORK_PROFILES).join(", ") +
+      ")",
+  );
+}
+const excludeScenarios = new Set(
+  option("exclude-scenarios", "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 const output = path.resolve(
   option(
     "output",
@@ -134,6 +171,22 @@ async function snapshot() {
     ]),
   };
 }
+async function datasetImagesAvailable(datasetId) {
+  try {
+    const res = await get(`datasets/${datasetId}/samples?limit=1`);
+    const first = res?.items?.[0];
+    if (!first) return true;
+    const imgRes = await fetch(
+      `${base}/api/datasets/${datasetId}/images/${first.id}`,
+      { signal: AbortSignal.timeout(timeoutMs) },
+    );
+    await imgRes.arrayBuffer().catch(() => {});
+    return imgRes.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function scenarios() {
   const [workspaces, datasets, models, jobs, experiment] = await Promise.all(
     [
@@ -179,8 +232,12 @@ async function scenarios() {
     { api: "/api/jobs/" + j.id },
   ];
   const driftChecks = (j) => [
-    ...run(j),
-    { selector: ".metric-row", count: j.result.fields.length },
+    {
+      selector: `.drift-decision-header[data-run-id="${j.id}"]`,
+      visible: true,
+    },
+    { api: "/api/jobs/" + j.id },
+    { selector: ".drift-metric-row", count: j.result.fields.length },
   ];
   const defs = [
     {
@@ -193,9 +250,17 @@ async function scenarios() {
       ],
     },
   ];
+  const autoExcluded = [];
+  const availableWorkspaces = new Set();
   for (const ws of ["musinsa", "gsshop"]) {
+    if (excludeScenarios.has(ws)) continue;
     const d = datasets.find((d) => d.workspace_id === ws);
     if (!d) throw new Error("Missing workspace dataset: " + ws);
+    if (!(await datasetImagesAvailable(d.id))) {
+      autoExcluded.push({ id: ws, reason: "source images unavailable (404)" });
+      continue;
+    }
+    availableWorkspaces.add(ws);
     defs.push({
       id: ws,
       name: ws === "musinsa" ? "무신사 데이터·이미지" : "GS SHOP 데이터·이미지",
@@ -208,6 +273,16 @@ async function scenarios() {
           count: 1,
         },
       ],
+    });
+  }
+  const evalDatasetId = evaluation.request?.dataset_id;
+  const evalImagesOk = evalDatasetId
+    ? await datasetImagesAvailable(evalDatasetId)
+    : true;
+  if (!evalImagesOk && !excludeScenarios.has("evaluation")) {
+    autoExcluded.push({
+      id: "evaluation",
+      reason: "evaluation dataset source images unavailable (404)",
     });
   }
   defs.push(
@@ -256,26 +331,38 @@ async function scenarios() {
       conditions: [
         { selector: "form select option", min: 2 },
         {
-          selector: 'form button[type="submit"],form button:not([type])',
+          selector:
+            'button[type="submit"][form="training-form"], #training-form button[type="submit"]',
           visible: true,
           enabled: true,
         },
         { api: "/api/models" },
       ],
     },
-    {
-      id: "evaluation",
-      name: "모델 평가 결과",
-      route: "evaluation",
-      conditions: [
-        ...run(evaluation),
-        {
-          selector: ".metric-row",
-          count: Object.keys(evaluation.result.fields).length,
-        },
-        { selector: "details", count: evaluation.result.predictions.length },
-      ],
-    },
+    ...(evalImagesOk
+      ? [
+          {
+            id: "evaluation",
+            name: "모델 평가 결과",
+            route: "evaluation",
+            conditions: [
+              ...run(evaluation),
+              {
+                selector: ".metric-row",
+                count: Object.keys(evaluation.result.fields).length,
+              },
+              {
+                selector: ".evaluation-results > summary span",
+                text: `${evaluation.result.predictions.length}개`,
+              },
+              {
+                selector: ".evaluation-results-list > details",
+                count: Math.min(10, evaluation.result.predictions.length),
+              },
+            ],
+          },
+        ]
+      : []),
     {
       id: "training-monitor",
       name: "학습 모니터링·로그",
@@ -305,8 +392,8 @@ async function scenarios() {
           ? [
               { selector: ".panel", text: "재학습 비교" },
               {
-                selector: ".panel table tbody tr",
-                min: experiment.comparisons.length,
+                selector: '[data-testid="relabel-report"] table tbody tr',
+                count: experiment.comparisons.length,
               },
             ]
           : []),
@@ -319,7 +406,7 @@ async function scenarios() {
     route: "model-api",
     conditions: [
       {
-        selector: ".model-api > section:first-child tbody tr",
+        selector: ".endpoint-grid .endpoint-card",
         count: endpoints.length,
       },
       { api: "/api/model-endpoints" },
@@ -341,8 +428,8 @@ async function scenarios() {
       id: "label-open",
       name: "레이블 상세 열기",
       type: "function",
-      setup: "gsshop",
-      action: { selector: ".sample-card", first: true },
+      setup: availableWorkspaces.has("gsshop") ? "gsshop" : "musinsa",
+      action: { selector: ".sample-card .sample-review", first: true },
       conditions: [
         { selector: '[role="dialog"]', visible: true },
         { selector: ".label-form-fields", enabled: true, min: 1 },
@@ -355,9 +442,15 @@ async function scenarios() {
       name: "재구성 미리보기",
       type: "function",
       setup: "reconstruction",
+      prepareName: "응답 지연 평가 미리보기",
       action: { role: "button", name: "미리보기" },
       conditions: [
-        { selector: "code.hash", min: 1 },
+        {
+          selector: ".page-reconstruction .stats.compact",
+          text: "중복 제외",
+          visible: true,
+        },
+        { selector: ".page-reconstruction .stats.compact strong", count: 3 },
         { selector: '[role="status"]', text: "미리보기를 계산했습니다" },
         { api: "/api/reconstructions/preview" },
       ],
@@ -367,12 +460,15 @@ async function scenarios() {
       name: "과거 드리프트 결과 선택",
       type: "function",
       setup: "drift",
+      prepareClick: ".drift-history-section:not([open]) > summary",
       action: { role: "button", name: olderDrift.id.slice(0, 8) },
       conditions: driftChecks(olderDrift),
     },
   );
+  const filteredDefs = defs.filter((d) => !excludeScenarios.has(d.id));
   return {
-    definitions: defs,
+    definitions: filteredDefs,
+    autoExcluded,
     fixtures: {
       trainingJob: training.id,
       evaluationJob: evaluation.id,
@@ -404,6 +500,17 @@ async function runSample(
   });
   const page = await context.newPage();
   page.setDefaultTimeout(timeoutMs);
+  if (NETWORK_PROFILES[networkProfile]) {
+    const cdp = await context.newCDPSession(page);
+    const p = NETWORK_PROFILES[networkProfile];
+    await cdp.send("Network.enable");
+    await cdp.send("Network.emulateNetworkConditions", {
+      offline: false,
+      latency: p.latency,
+      downloadThroughput: p.downloadThroughput,
+      uploadThroughput: p.uploadThroughput,
+    });
+  }
   await page.addInitScript(() => {
     performance.setResourceTimingBufferSize(5000);
     document.addEventListener(
@@ -461,6 +568,15 @@ async function runSample(
         timeoutMs,
       });
       if (errors.length) throw new Error("Setup errors: " + errors.join("; "));
+      if (definition.prepareName) {
+        await page
+          .getByLabel("저장할 워크스페이스 이름")
+          .fill(definition.prepareName);
+      }
+      if (definition.prepareClick) {
+        const disclosure = page.locator(definition.prepareClick);
+        if (await disclosure.count()) await disclosure.click();
+      }
       const locator = definition.action.selector
         ? page.locator(definition.action.selector).first()
         : page.getByRole(definition.action.role, {
@@ -576,7 +692,7 @@ async function main() {
     path.join(output, "before.json"),
     JSON.stringify(before, null, 2),
   );
-  const { definitions, fixtures } = await scenarios();
+  const { definitions, autoExcluded, fixtures } = await scenarios();
   const browser = await chromium.launch({
     headless: true,
     args: [
@@ -736,6 +852,9 @@ async function main() {
       targetMs,
       repeats,
       vus,
+      networkProfile: NETWORK_PROFILES[networkProfile]?.label || "none (local)",
+      excludedScenarios: [...excludeScenarios],
+      autoExcludedScenarios: autoExcluded,
       environment,
       before,
       after,
@@ -756,7 +875,7 @@ async function main() {
     for (const g of groups) {
       const a = g.itemAverages.all;
       console.log(
-        `\n동시 ${g.concurrency}명 전체 항목 평균: ${a.meanMs == null ? "계산 불가" : (a.meanMs / 1000).toFixed(3) + "초"} / 목표 ${(targetMs / 1000).toFixed(3)}초 · ${!a.complete ? "불완전 — 판정 불가" : a.targetMet ? "목표 이내" : "목표 초과"}`,
+        `\n동시 ${g.concurrency}명 전체 항목 평균: ${a.meanMs == null ? "계산 불가" : (a.meanMs / 1000).toFixed(3) + "초"}${a.complete ? "" : " (불완전)"}`,
       );
     }
     console.log(

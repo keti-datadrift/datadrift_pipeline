@@ -43,26 +43,25 @@ def samples(
     offset: int = Query(0, ge=0),
     limit: int = Query(24, ge=1, le=100),
 ):
+    if attribute is None and not q:
+        total, page = s.dataset_sample_page(
+            did,
+            split=split,
+            source=source,
+            review=review,
+            offset=offset,
+            limit=limit,
+            ids_only=ids_only,
+        )
+        if ids_only:
+            return {"total": total, "ids": page}
+        return {"total": total, "items": [public_sample(r) for r in page]}
     rows = [
         r
-        for r in s.get("dataset", did)["rows"]
-        if (split is None or r["split"] == split)
-        and (source is None or r["source"] == source)
-        and (
-            review is None
-            or (review == "unlabeled" and r.get("label_state") == "unlabeled")
-            or (
-                review == "verified"
-                and r.get("human_verified")
-                and r.get("label_state") != "unlabeled"
-            )
-            or (
-                review == "pending"
-                and not r.get("human_verified")
-                and r.get("label_state") != "unlabeled"
-            )
+        for r in s.dataset_rows_filtered(
+            did, split=split, source=source, review=review
         )
-        and (
+        if (
             attribute is None
             or (
                 attribute not in r.get("unscored_fields", [])
@@ -97,7 +96,7 @@ def samples(
 
 @router.get("/api/datasets/{did}/samples/{sid}")
 def sample_detail(did: str, sid: str):
-    row = next((r for r in s.get("dataset", did)["rows"] if r["id"] == sid), None)
+    row = s.dataset_sample_get(did, sid)
     if row is None:
         raise HTTPException(404, "이미지를 찾을 수 없습니다.")
     return public_sample(row)
